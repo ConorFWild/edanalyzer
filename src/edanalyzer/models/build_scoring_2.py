@@ -402,3 +402,198 @@ class LitBuildScoring(lt.LightningModule):
 
 
         self.test_annotations.clear()
+
+
+class LitBuildScoringClassify(lt.LightningModule):
+    def __init__(self, output_dir, config):
+        super().__init__()
+        self.z_encoder = _resnet(
+            'resnet10',
+            BasicBlock,
+            [config['blocks_1'], config['blocks_2'], config['blocks_3'], config['blocks_4'], ],
+            False, False,
+            num_classes=2,
+            num_input=3,
+            headless=True,
+            drop_rate=config['drop_rate'],
+            config=config,
+        ).float()
+     
+        self.fc = nn.Sequential(
+            nn.Linear(config['planes_5'], 1),
+        )
+        self.train_annotations = []
+        self.test_annotations = []
+
+        self.output = output_dir
+        self.lr = config['lr']
+        self.wd = config['wd']
+        self.batch_size = config['batch_size']
+        self.max_pos_atom_mask_radius = config['max_pos_atom_mask_radius']
+
+    def forward(self, z,):
+        z_encoding = self.z_encoder(z)
+        score = F.softmax(self.fc(z_encoding))
+
+        return score
+
+    def configure_optimizers(self):
+        optimizer = torch.optim.AdamW(self.parameters(), lr=self.lr, weight_decay=self.wd)
+        return {
+            "optimizer": optimizer,
+        }
+
+    def training_step(self, train_batch, batch_idx):
+        (meta_idx, decoy_idx, embedding_idx, system, dtag, event_num), z, m, rmsd, corr, y = train_batch
+        y = y.view(y.size(0), -1)
+
+        z_encoding = self.z_encoder(z)
+
+        score = F.softmax(self.fc(z_encoding))
+        loss = categorical_loss(score, y)
+
+
+        self.log('train_loss', loss , 4, batch_size=self.batch_size, sync_dist=True)
+
+
+        for j in range(len(meta_idx)):
+            self.train_annotations.append(
+                {
+                    "meta_idx": int(meta_idx[j].to(torch.device("cpu")).detach().numpy()),
+                    "decoy_idx": int(decoy_idx[j].to(torch.device("cpu")).detach().numpy()),
+                    "y": float(y[j].to(torch.device("cpu")).detach().numpy()),
+                    "y_hat": float(score[j]).to(torch.device("cpu")).detach().numpy(),
+                    "rmsd": float(rmsd[j].to(torch.device("cpu")).detach().numpy()),
+                    "system": str(system[j]),
+                    "dtag": str(dtag[j]),
+                    "event_num": int(event_num[j])
+                }
+            )
+        return loss
+
+    def validation_step(self, test_batch, batch_idx):
+        (meta_idx, decoy_idx, embedding_idx, system, dtag, event_num), z, m, rmsd, corr, y = test_batch
+        y = y.view(y.size(0), -1)
+    
+        z_encoding = self.z_encoder(z)
+
+        score = F.softmax(self.fc(z_encoding))
+        loss = categorical_loss(score, y)
+
+
+        self.log('test_loss', loss, 4, batch_size=self.batch_size, sync_dist=True)
+
+        for j in range(len(meta_idx)):
+            self.test_annotations.append(
+                {
+                    "meta_idx": int(meta_idx[j].to(torch.device("cpu")).detach().numpy()),
+                    "decoy_idx": int(decoy_idx[j].to(torch.device("cpu")).detach().numpy()),
+                    "y": float(y[j].to(torch.device("cpu")).detach().numpy()),
+                    "y_hat": float(score[j]).to(torch.device("cpu")).detach().numpy(),
+                    "rmsd": float(rmsd[j].to(torch.device("cpu")).detach().numpy()),
+                    "system": str(system[j]),
+                    "dtag": str(dtag[j]),
+                    "event_num": int(event_num[j])
+                }
+            )
+
+    def on_train_epoch_end(self):
+        # Get the table file
+        store_file = self.output / 'annotations.zarr'
+
+        # If store: Load the store and group
+        if store_file.exists():
+            root = zarr.open(store_file, mode='a')
+            train_annotation_table = root['train_annotations']
+
+        # Else: Create store and create groups
+        else:
+            root = zarr.open(store_file, mode='a')
+            train_annotation_table = root.create_dataset(
+                'train_annotations',
+                shape=(0,),
+                chunks=(1000,),
+                dtype=annotation_dtype,
+                compressor=Blosc(cname='zstd', clevel=9, shuffle=Blosc.SHUFFLE)
+            )
+            test_annotation_table = root.create_dataset(
+                'test_annotations',
+                shape=(0,),
+                chunks=(1000,),
+                dtype=annotation_dtype,
+                compressor=Blosc(cname='zstd', clevel=9, shuffle=Blosc.SHUFFLE)
+            )
+
+        # Append annotations
+        annotations = np.array(
+            [
+                (
+                    int(self.trainer.current_epoch),
+                    int(_annotation['meta_idx']),
+                    int(_annotation['decoy_idx']),
+                    float(_annotation['y']),
+                    float(_annotation['y_hat']),
+                    float(_annotation['rmsd']),
+                    0.0, 0.0, 0.0, 0.0,
+                    str(_annotation['system']),
+                    str(_annotation['dtag']),
+                    int(_annotation['event_num'])
+                )
+                for _annotation in self.train_annotations
+            ],
+            dtype=annotation_dtype
+        )
+        train_annotation_table.append(annotations)
+
+        self.train_annotations.clear()
+
+    def on_validation_epoch_end(self):
+        # Get the table file
+        store_file = self.output / 'annotations.zarr'
+
+        # If store: Load the store and group
+        if store_file.exists():
+            root = zarr.open(store_file, mode='a')
+            test_annotation_table = root['test_annotations']
+
+        # Else: Create store and create groups
+        else:
+            root = zarr.open(store_file, mode='a')
+            train_annotation_table = root.create_dataset(
+                'train_annotations',
+                shape=(0,),
+                chunks=(1000,),
+                dtype=annotation_dtype,
+                compressor=Blosc(cname='zstd', clevel=9, shuffle=Blosc.SHUFFLE)
+            )
+            test_annotation_table = root.create_dataset(
+                'test_annotations',
+                shape=(0,),
+                chunks=(1000,),
+                dtype=annotation_dtype,
+                compressor=Blosc(cname='zstd', clevel=9, shuffle=Blosc.SHUFFLE)
+            )
+
+        # Append annotations
+
+        annotations = np.array(
+            [
+                (
+                    int(self.trainer.current_epoch),
+                    int(_annotation['meta_idx']),
+                    int(_annotation['decoy_idx']),
+                    float(_annotation['y']),
+                    float(_annotation['y_hat']),
+                    float(_annotation['rmsd']),                    
+                    0.0,0.0,0.0,0.0,
+                    str(_annotation['system']),
+                    str(_annotation['dtag']),
+                    int(_annotation['event_num'])
+                )
+                for _annotation in self.test_annotations
+            ],
+            dtype=annotation_dtype
+        )
+        test_annotation_table.append(annotations)
+
+        self.test_annotations.clear()

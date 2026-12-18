@@ -477,3 +477,212 @@ class BuildScoringDataset(Dataset):
             torch.from_numpy(np.array(score, dtype=np.float32)),
             torch.from_numpy(np.array(hit, dtype=np.float32))
         )
+
+
+class BuildScoringDatasetClassification(Dataset):
+
+    def __init__(self, zarr_path, config):
+        self.root = zarr.open(zarr_path, mode='r')
+
+        self.test_train =  config['test_train']
+
+        self.meta_table = self.root['meta_sample']
+        self.xmap_table = self.root['xmap_sample']
+        self.zmap_table = self.root['z_map_sample']
+        self.decoy_table = self.root['decoy_pose_sample']
+        self.ligand_data_table = self.root['ligand_data']
+        self.known_hit_pose = self.root['known_hit_pose']
+        self.delta_table = self.root['delta']
+
+        self.sample_indexes = config['samples']
+
+        if config['test_train'] == 'train':
+            self.resampled_indexes = self.sample_indexes #+ (self.resampled_indexes * config['pos_resample_rate'])
+        elif config['test_train'] == 'test':
+            self.resampled_indexes = []
+            for _sample in self.sample_indexes:
+                for _idx, _row in _sample['meta_to_decoy'].iterrows():
+                    new_sample = {
+                        'meta': _sample['meta'],
+                        'decoy_idx': int(_row['idx']),
+                    }
+                    self.resampled_indexes.append(new_sample)
+
+        self.max_x_blur = config['max_x_blur']
+        self.max_z_blur = config['max_z_blur']
+        self.max_pos_atom_mask_radius = config['max_pos_atom_mask_radius']
+        self.max_x_noise = config['max_x_noise']
+        self.max_z_noise = config['max_z_noise']
+        self.p_flip = config['p_flip']
+        self.z_mask_radius = config['z_mask_radius']
+        self.z_cutoff = config['z_cutoff']
+        self.rmsd_cutoff = config['rmsd_cutoff']
+
+    def __len__(self):
+        return len(self.resampled_indexes)
+
+    def __getitem__(self, idx: int):
+        # Get the sample data
+
+        grid_size = 32
+        sd = 16/grid_size
+
+        sample_data = self.resampled_indexes[idx]
+
+        # Get the metadata, decoy pose and embedding
+        _meta_idx = sample_data['meta']
+        if self.test_train == 'train':
+            _decoy_idx = int(sample_data['meta_to_decoy'].sample().iloc[0]['idx'])
+
+        elif self.test_train == 'test':
+            _decoy_idx = sample_data['decoy_idx']
+
+        _meta = self.meta_table[_meta_idx]
+        _decoy = self.decoy_table[_decoy_idx]
+
+        # Get rng
+        rng = np.random.default_rng()
+
+        # Get the decoy
+        valid_mask = _decoy['elements'] != 0
+        valid_poss = _decoy['positions'][valid_mask]
+        valid_elements = _decoy['elements'][valid_mask]
+        centroid = np.mean(valid_poss, axis=0)
+
+        sample_array = np.zeros(
+            (grid_size, grid_size, grid_size),
+            dtype=np.float32,
+        )
+
+        if self.test_train == 'train':
+            orientation = _get_random_orientation()
+        else:
+            orientation = np.eye(3)
+        transform = _get_transform_from_orientation_centroid(
+            orientation,
+            centroid,
+            n=grid_size,
+            sd=sd
+        )
+
+        decoy_residue = _get_res_from_arrays(
+            valid_poss,
+            valid_elements,
+        )
+
+        decoy_score_mask_grid = _get_ligand_mask_float(
+            decoy_residue,
+            radius=self.max_pos_atom_mask_radius,
+            n=180,
+            r=45.0
+        )
+        image_score_decoy_mask = _sample_xmap(
+            decoy_score_mask_grid,
+            transform,
+            np.copy(sample_array)
+        )
+        image_score_decoy_mask[image_score_decoy_mask < 0.5] = 0.0
+        image_score_decoy_mask[image_score_decoy_mask >= 0.5] = 1.0
+
+        # Get mask of hit for score calculation
+        score = _decoy['overlap_score']
+
+        # Get maps
+        xmap_sample_data = self.xmap_table[_meta['idx']]['sample']
+        z_map_sample_data = self.zmap_table[_meta['idx']]['sample']
+
+
+        # mask
+        if self.test_train == 'train':
+            u_s = rng.uniform(0.0, self.max_x_blur)
+            xmap_sample_data = gaussian_filter(xmap_sample_data, sigma=u_s)
+
+            u_s = rng.uniform(0.0, self.max_z_blur)
+            z_map_sample_data = gaussian_filter(z_map_sample_data, sigma=u_s)
+
+        xmap = _get_grid_from_hdf5(xmap_sample_data)
+        zmap = _get_grid_from_hdf5(z_map_sample_data)
+
+        xmap_sample = _sample_xmap(
+            xmap,
+            transform,
+            np.copy(sample_array)
+        )
+        z_map_sample = _sample_xmap(
+            zmap,
+            transform,
+            np.copy(sample_array)
+        )
+
+        if self.test_train == 'train':
+            u_s = rng.uniform(0.0, self.max_x_noise)
+            noise = rng.normal(size=(grid_size,grid_size,grid_size)) * u_s
+            z_map_sample += noise.astype(np.float32)
+
+            u_s = rng.uniform(0.0, self.max_z_noise)
+            noise = rng.normal(size=(grid_size,grid_size,grid_size)) * u_s
+            xmap_sample += noise.astype(np.float32)
+
+        if (self.test_train == 'train') & (rng.uniform(0.0, 1.0) > self.p_flip):
+            if rng.uniform(0.0, 1.0) > 0.5:
+                xmap_sample = np.flip(xmap_sample, 0)
+                z_map_sample = np.flip(z_map_sample, 0)
+                image_score_decoy_mask = np.flip(image_score_decoy_mask, 0)
+
+            if rng.uniform(0.0, 1.0) > 0.5:
+                xmap_sample = np.flip(xmap_sample, 1)
+                z_map_sample = np.flip(z_map_sample, 1)
+                image_score_decoy_mask = np.flip(image_score_decoy_mask, 1)
+
+            if rng.uniform(0.0, 1.0) > 0.5:
+                xmap_sample = np.flip(xmap_sample, 2)
+                z_map_sample = np.flip(z_map_sample, 2)
+                image_score_decoy_mask = np.flip(image_score_decoy_mask, 2)
+
+        rmsd = _decoy['rmsd']
+        if self.test_train == 'train':
+            if rmsd < self.rmsd_cutoff:
+                hit = [0.025, 0.975]
+            elif rmsd >= self.rmsd_cutoff:
+                hit = [0.975, 0.025]
+            else:
+                raise Exception
+        else:
+            if rmsd < self.rmsd_cutoff:
+                hit = [0.0, 1.0]
+            elif rmsd >= self.rmsd_cutoff:
+                hit = [1.0, 0.0]
+            else:
+                raise Exception
+
+
+        # Return data
+        return (
+            [
+                _meta['idx'],
+                _decoy['idx'],
+                0,
+                str(_meta['system']),
+                str(_meta['dtag']),
+                int(_meta['event_num']),
+            ],
+            torch.from_numpy(
+                np.stack(
+                    [
+                        z_map_sample * image_score_decoy_mask,
+                        xmap_sample * image_score_decoy_mask ,
+                        image_score_decoy_mask
+                    ],
+                    axis=0,
+                    dtype=np.float32
+                )),
+            torch.from_numpy(
+                np.stack(
+                    [image_score_decoy_mask],
+                    axis=0,
+                    dtype=np.float32
+                )),
+            torch.from_numpy(np.array(rmsd, dtype=np.float32)),
+            torch.from_numpy(np.array(score, dtype=np.float32)),
+            torch.from_numpy(np.array(hit, dtype=np.float32))
+        )
