@@ -87,8 +87,8 @@ def _get_train_test_idxs_full_conf(root, config):
             [
                 sample(positive_samples, num_samples), 
                 sample(negative_samples, num_samples),
-                ]
-                )
+            ]
+        )
 
         if len(balanced_decoys) == 0:
             print(f'No decoys for {_meta}!')

@@ -27,6 +27,7 @@ from .base import (
     _get_grid_from_hdf5,
     _get_ed_mask_float
 )
+from .event_scoring import get_ligand_array_from_lig_frame
 
 
 from scipy.ndimage import gaussian_filter
@@ -576,6 +577,7 @@ class BuildScoringDatasetClassification(Dataset):
             n=180,
             r=45.0
         )
+        
         image_score_decoy_mask = _sample_xmap(
             decoy_score_mask_grid,
             transform,
@@ -583,6 +585,12 @@ class BuildScoringDatasetClassification(Dataset):
         )
         image_score_decoy_mask[image_score_decoy_mask < 0.5] = 0.0
         image_score_decoy_mask[image_score_decoy_mask >= 0.5] = 1.0
+
+        ligand_atom_array = get_ligand_array_from_lig_frame(
+                    decoy_residue, 
+                    transform, 
+                    use_ligand=True,
+                    )
 
         # Get mask of hit for score calculation
         score = _decoy['overlap_score']
@@ -672,7 +680,7 @@ class BuildScoringDatasetClassification(Dataset):
                         z_map_sample * image_score_decoy_mask,
                         xmap_sample * image_score_decoy_mask ,
                         image_score_decoy_mask
-                    ],
+                    ] + [x for x in ligand_atom_array],
                     axis=0,
                     dtype=np.float32
                 )),
