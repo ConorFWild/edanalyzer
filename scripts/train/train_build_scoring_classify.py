@@ -11,6 +11,7 @@ import numpy as np
 import tables
 import zarr
 import pandas as pd
+import time
 
 from edanalyzer.datasets.build_scoring_7 import BuildScoringDatasetClassification
 from edanalyzer.models.build_scoring_2 import LitBuildScoringClassify
@@ -43,23 +44,37 @@ def _get_train_test_idxs_full_conf(root, config):
     # Sample distribution is now 1/3 positive to negative, and every positive map appears the same number of
     # times negatively, and every positive fragment appears appears twice negatively
 
+    b = time.time()
     metadata_table = pd.DataFrame(root['meta_sample'][:])
+    e = time.time()
+    rprint(f'Loaded metadata in {round(e-b, 2)} secounds')
+    
+    b = time.time()
     decoy_table = pd.DataFrame(
         root['decoy_pose_sample'].get_basic_selection(slice(None), fields=['idx', 'meta_idx', 'rmsd']))
+    e = time.time()
+    rprint(f'Loaded decoys in {round(e-b, 2)} secounds')
 
     decoy_table['idx'] = np.arange(len(decoy_table))
     rprint(f'Len of decoy table: {len(decoy_table)}')
 
+    b = time.time()
     train_samples = metadata_table[~metadata_table['system'].isin(config['test']['test_systems'])]
     test_samples = metadata_table[metadata_table['system'].isin(config['test']['test_systems'])]
+    e = time.time()
+    rprint(f'Got train and test systems in {round(e-b, 2)} secounds')
 
+    b = time.time()
     meta_to_decoy = {
         idx: decoy_table[decoy_table['meta_idx'] == idx]
         for idx
         in metadata_table['idx']
     }
+    e = time.time()
+    rprint(f'Mapped meta to decoys in {round(e-b, 2)} secounds')
 
     # Add the train samples
+    b = time.time()
     train_idxs = []
     for _idx, _meta in train_samples.iterrows():
         decoys = meta_to_decoy[_meta["idx"]]
@@ -84,8 +99,12 @@ def _get_train_test_idxs_full_conf(root, config):
                 'meta_to_decoy': balanced_decoys,
             }
         )
+    e = time.time()
+    rprint(f'Got train samples in {round(e-b, 2)} secounds')
 
     # Get the test samples
+    b = time.time()
+
     test_idxs = []
     for _idx, _meta in test_samples.iterrows():
         decoys = meta_to_decoy[_meta["idx"]]
@@ -96,10 +115,10 @@ def _get_train_test_idxs_full_conf(root, config):
 
         balanced_decoys = pd.concat(
             [
-                sample(positive_samples, num_samples), 
-                sample(negative_samples, num_samples),
-                ]
-                )
+                positive_samples,
+                negative_samples,
+            ]
+        )
 
         if len(balanced_decoys) == 0:
             print(f'No decoys for {_meta}!')
@@ -110,6 +129,9 @@ def _get_train_test_idxs_full_conf(root, config):
                 'meta_to_decoy': balanced_decoys,
             }
         )
+    e = time.time()
+    rprint(f'Got test samples in {round(e-b, 2)} secounds')
+
 
     train_config = {
         'test_train': 'train',
